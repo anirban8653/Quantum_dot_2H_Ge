@@ -41,7 +41,9 @@ def build_dot(Nx_spin, box_factor=box_factor):
     dx = Lbox / (Nx_spin + 1)
     x = (np.arange(Nx_spin) - Nx_spin // 2) * dx
 
-    D2 = diags([np.ones(Nx_spin - 1), -2.0 * np.ones(Nx_spin), np.ones(Nx_spin - 1)],
+    D2 = diags([np.ones(Nx_spin - 1), 
+                -2.0 * np.ones(Nx_spin), 
+                np.ones(Nx_spin - 1)],
                offsets=[-1, 0, 1], format="csr") / dx**2
     kappa = hbar_omega_eV**2 / (4.0 * A_abs)
     H_orb = Ev * eye(Nx_spin, format="csr") + A_hole * D2 + diags(-kappa * x**2, 0, format="csr")

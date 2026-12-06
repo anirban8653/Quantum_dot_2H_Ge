@@ -59,7 +59,7 @@ DATA_DIR      = "import_data"
 # A_hole (effective-mass coefficient) source:
 #   True  -> field-dependent file matching E_dc_theta (see A_HOLE_FILES)
 #   False -> zero-field file A_hole_data_E0.npy for every direction (reference check)
-USE_FIELD_DEPENDENT_A_HOLE = False
+USE_FIELD_DEPENDENT_A_HOLE = True
 A_HOLE_FILE_E0 = "A_hole_data_E0.npy"
 A_HOLE_FILES  = {               # theta_E (deg) -> file
     0.0:  "A_hole_data_Ez.npy",

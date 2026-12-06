@@ -56,6 +56,16 @@ E_dc_Vum      = 6.0
 E_dc_thetas   = (0.0, 90.0, 83.2)
 E_dc_theta    = E_dc_thetas[0]  # set by the loop in __main__
 DATA_DIR      = "import_data"
+# A_hole (effective-mass coefficient) source:
+#   True  -> field-dependent file matching E_dc_theta (see A_HOLE_FILES)
+#   False -> zero-field file A_hole_data_E0.npy for every direction (reference check)
+USE_FIELD_DEPENDENT_A_HOLE = False
+A_HOLE_FILE_E0 = "A_hole_data_E0.npy"
+A_HOLE_FILES  = {               # theta_E (deg) -> file
+    0.0:  "A_hole_data_Ez.npy",
+    90.0: "A_hole_data_Ey.npy",
+    83.2: "A_hole_data_Ethetha.npy",
+}
 R_INCLUDES_FIELD = True         # see main_EDSR_fixed_Zeeman_angle_sweep.py
 E_ac_Vum      = 1e-3
 f_orb_GHz     = 100.0
@@ -78,6 +88,17 @@ N_PROCESSES   = 10
 # ==================================================
 # Model (built once per worker)
 # ==================================================
+def a_hole_file(theta_E):
+    """A_hole file for dc-field direction theta_E (deg), honouring the switch."""
+    if not USE_FIELD_DEPENDENT_A_HOLE:
+        return A_HOLE_FILE_E0
+    for th, fname in A_HOLE_FILES.items():
+        if abs(th - theta_E) < 1e-6:
+            return fname
+    raise KeyError(f"No A_hole file for theta_E = {theta_E} deg; add it to A_HOLE_FILES "
+                   f"or set USE_FIELD_DEPENDENT_A_HOLE = False")
+
+
 def build_model():
     def load(name):
         return np.load(os.path.join(DATA_DIR, name))
@@ -86,7 +107,8 @@ def build_model():
     tag_R = f"th{E_dc_theta:.2f}_E{E_dc_Vum:.2f}_N{N}_L{L}"        # R_mat_th83.20_E6.00_N100_L300.npy
     M = np.array([load(f"M{a}_{tag_M}.npy") for a in "xyz"])          # (3,2,2) eV/T  g_factor matrix
     R_dc = load(f"R_mat_{tag_R}.npy")            # Rashba matrix
-    A_hole = float(load("A_hole_data.npy"))
+    A_hole = float(load(a_hole_file(E_dc_theta)))
+    # print(f"Loaded A_hole = {A_hole} eV A^2 from {a_hole_file(E_dc_theta)}")
     Ev = float(load("band_edge.npy"))
 
     hbar_omega_eV = h_eVs * f_orb_GHz * 1e9
@@ -121,8 +143,12 @@ def build_model():
 MODEL = None
 
 
-def init_worker():
-    global MODEL
+def init_worker(theta_E):
+    # The dc-field direction is passed explicitly: with the "spawn" start method
+    # (default on macOS and Windows) workers re-import this module and would
+    # otherwise always see E_dc_theta = E_dc_thetas[0].
+    global MODEL, E_dc_theta
+    E_dc_theta = theta_E
     MODEL = build_model()
 
 
@@ -184,8 +210,9 @@ def main():
     jobs = [(t, p) for t in theta for p in phi_calc]
     print(f"E^dc = {E_dc_Vum} V/um at theta_E = {E_dc_theta:.2f} deg, f_Z = {target_fZ_GHz} GHz: "
           f"{len(theta)} theta x {len(phi_calc)} phi = {len(jobs)} points, {N_PROCESSES} processes")
+    print(f"A_hole file: {a_hole_file(E_dc_theta)}")
 
-    with Pool(N_PROCESSES, initializer=init_worker) as pool:
+    with Pool(N_PROCESSES, initializer=init_worker, initargs=(E_dc_theta,)) as pool:
         res = list(tqdm(pool.imap(compute_point, jobs, chunksize=4), total=len(jobs), unit="pt"))
     res = np.array(res, dtype=float).reshape(len(theta), len(phi_calc), 5)
 
@@ -204,14 +231,16 @@ def main():
 
 
 # ---------- exporting output as .npz and .dat ----------
-    fname = f"EDSR_sphere_map_fz_{target_fZ_GHz:g}_Eth{E_dc_theta:.2f}dc_{E_dc_Vum:g}.npz"
+    a_tag = "" if USE_FIELD_DEPENDENT_A_HOLE else "_AholeE0"   # keep reference runs separate
+    fname = f"EDSR_sphere_map_fz_{target_fZ_GHz:g}_Eth{E_dc_theta:.2f}dc_{E_dc_Vum:g}{a_tag}.npz"
     np.savez(fname,
              theta_deg=theta, phi_deg=phi_full,
              fR_MHz=res[..., 0], B_T=res[..., 1], g_eff=res[..., 2], fZ_GHz=res[..., 3],
              converged=res[..., 4].astype(bool),
              E_dc_Vum=E_dc_Vum, E_dc_theta_deg=E_dc_theta, target_fZ_GHz=target_fZ_GHz,
              E_ac_Vum=E_ac_Vum, f_orb_GHz=f_orb_GHz, L=L, N=N, B_max_T=B_max_T,
-             l0_nm=model["l0_A"] / 10, l_so_nm=model["l_so_A"] / 10)
+             l0_nm=model["l0_A"] / 10, l_so_nm=model["l_so_A"] / 10,
+             A_hole_file=a_hole_file(E_dc_theta))
 
     
     # one row per (theta, phi); theta is the outer loop, phi the inner loop.
@@ -226,7 +255,8 @@ def main():
     header = (
         f"EDSR sphere map: E^dc = {E_dc_Vum} V/um at theta_E = {E_dc_theta:.2f} deg (from z), f_Z = {target_fZ_GHz} GHz, "
         f"E_ac = {E_ac_Vum} V/um, f_orb = {f_orb_GHz} GHz, N = {N}, L = {L}, "
-        f"l0 = {model['l0_A']/10:.4f} nm, l_so = {model['l_so_A']/10:.4f} nm, B_max = {B_max_T} T\n"
+        f"l0 = {model['l0_A']/10:.4f} nm, l_so = {model['l_so_A']/10:.4f} nm, B_max = {B_max_T} T, "
+        f"A_hole from {a_hole_file(E_dc_theta)}\n"
         f"grid: {len(theta)} theta x {len(phi_full)} phi (NaN = needs B > B_max)\n"
         "theta_deg  phi_deg  fR_MHz  B_T  g_eff  fZ_GHz  converged"
     )
@@ -249,5 +279,5 @@ def main():
 
 
 if __name__ == "__main__":
-    for E_dc_theta in E_dc_thetas:  # workers are forked after this is set, so they see the current direction
+    for E_dc_theta in E_dc_thetas:  # passed to the workers through initargs (see init_worker)
         main()

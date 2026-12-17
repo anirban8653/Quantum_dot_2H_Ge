@@ -56,19 +56,11 @@ E_dc_Vum      = 6.0
 E_dc_thetas   = (0.0, 90.0, 83.2)
 E_dc_theta    = E_dc_thetas[0]  # set by the loop in __main__
 DATA_DIR      = "import_data"
-# A_hole (effective-mass coefficient) source:
-#   True  -> field-dependent file matching E_dc_theta (see A_HOLE_FILES)
-#   False -> zero-field file A_hole_data_E0.npy for every direction (reference check)
-USE_FIELD_DEPENDENT_A_HOLE = True
-A_HOLE_FILE_E0 = "A_hole_data_E0.npy"
-A_HOLE_FILES  = {               # theta_E (deg) -> file
-    0.0:  "A_hole_data_Ez.npy",
-    90.0: "A_hole_data_Ey.npy",
-    83.2: "A_hole_data_Ethetha.npy",
-}
+# per-angle dot parameters: theta_E, m*, A_h, Ev, f_orb, kappa (one row per theta_E)
+DOT_PARAM_FILE = f"dot_parameters_{E_dc_Vum:g}_Vum_N{N}_L{L}.dat"
+
 R_INCLUDES_FIELD = True         # see main_EDSR_fixed_Zeeman_angle_sweep.py
 E_ac_Vum      = 1e-3
-f_orb_GHz     = 100.0
 box_factor    = 8.0
 Nx_spin       = 401
 num_eigs      = 6               # only the top pair is needed
@@ -82,21 +74,25 @@ dtheta_fine   = 0.25            # deg, inside the band
 dphi          = 2.0             # deg
 USE_INVERSION_SYMMETRY = True
 
-N_PROCESSES   = 10
+N_PROCESSES   = 5
 
 
 # ==================================================
 # Model (built once per worker)
 # ==================================================
-def a_hole_file(theta_E):
-    """A_hole file for dc-field direction theta_E (deg), honouring the switch."""
-    if not USE_FIELD_DEPENDENT_A_HOLE:
-        return A_HOLE_FILE_E0
-    for th, fname in A_HOLE_FILES.items():
-        if abs(th - theta_E) < 1e-6:
-            return fname
-    raise KeyError(f"No A_hole file for theta_E = {theta_E} deg; add it to A_HOLE_FILES "
-                   f"or set USE_FIELD_DEPENDENT_A_HOLE = False")
+def load_dot_parameters(theta_E):
+    """Dot parameters for dc-field angle theta_E (deg) from DOT_PARAM_FILE.
+
+    Returns dict with mstar (m0), A_hole (eV A^2), Ev (eV), f_orb_GHz, kappa (eV/A^2).
+    """
+    data = np.atleast_2d(np.loadtxt(os.path.join(DATA_DIR, DOT_PARAM_FILE)))
+    rows = np.flatnonzero(np.abs(data[:, 0] - theta_E) < 1e-6)
+    if rows.size == 0:
+        raise KeyError(f"theta_E = {theta_E} deg not in {DOT_PARAM_FILE} "
+                       f"(available: {data[:, 0].tolist()})")
+    _, mstar, A_hole, Ev_meV, f_orb_GHz, kappa = data[rows[0]]
+    return dict(mstar=mstar, A_hole=A_hole, Ev=Ev_meV * 1e-3,
+                f_orb_GHz=f_orb_GHz, kappa=kappa)
 
 
 def build_model():
@@ -107,9 +103,8 @@ def build_model():
     tag_R = f"th{E_dc_theta:.2f}_E{E_dc_Vum:.2f}_N{N}_L{L}"        # R_mat_th83.20_E6.00_N100_L300.npy
     M = np.array([load(f"M{a}_{tag_M}.npy") for a in "xyz"])          # (3,2,2) eV/T  g_factor matrix
     R_dc = load(f"R_mat_{tag_R}.npy")            # Rashba matrix
-    A_hole = float(load(a_hole_file(E_dc_theta)))
-    # print(f"Loaded A_hole = {A_hole} eV A^2 from {a_hole_file(E_dc_theta)}")
-    Ev = float(load("band_edge.npy"))
+    p = load_dot_parameters(E_dc_theta)
+    A_hole, Ev, f_orb_GHz, kappa = p["A_hole"], p["Ev"], p["f_orb_GHz"], p["kappa"]
 
     hbar_omega_eV = h_eVs * f_orb_GHz * 1e9
     A_abs = abs(A_hole)
@@ -120,7 +115,6 @@ def build_model():
 
     D2 = diags([np.ones(Nx_spin - 1), -2.0 * np.ones(Nx_spin), np.ones(Nx_spin - 1)],
                offsets=[-1, 0, 1], format="csr") / dx**2
-    kappa = hbar_omega_eV**2 / (4.0 * A_abs)
     H_orb = Ev * eye(Nx_spin, format="csr") + A_hole * D2 + diags(-kappa * x**2, 0, format="csr")
     H_dot = kron(H_orb, eye(2, format="csr"), format="csr")
 
@@ -137,7 +131,7 @@ def build_model():
 
     return dict(M=M, R=R_scale * R_dc, H0=(H_dot + H_SO).tocsr(), D=D_drive.tocsr(),
                 E_ref=Ev, hbar_omega_eV=hbar_omega_eV, l0_A=l0_A, l_so_A=l_so_A,
-                E_ac_VA=E_ac_VA)
+                E_ac_VA=E_ac_VA, A_hole=A_hole, f_orb_GHz=f_orb_GHz, kappa=kappa)
 
 
 MODEL = None
@@ -210,7 +204,9 @@ def main():
     jobs = [(t, p) for t in theta for p in phi_calc]
     print(f"E^dc = {E_dc_Vum} V/um at theta_E = {E_dc_theta:.2f} deg, f_Z = {target_fZ_GHz} GHz: "
           f"{len(theta)} theta x {len(phi_calc)} phi = {len(jobs)} points, {N_PROCESSES} processes")
-    print(f"A_hole file: {a_hole_file(E_dc_theta)}")
+    p = load_dot_parameters(E_dc_theta)
+    print(f"Dot parameters from {DOT_PARAM_FILE}: A_h = {p['A_hole']:.5f} eV A^2, "
+          f"Ev = {p['Ev'] * 1e3:.4f} meV, f_orb = {p['f_orb_GHz']:.4f} GHz, kappa = {p['kappa']:.6e} eV/A^2")
 
     with Pool(N_PROCESSES, initializer=init_worker, initargs=(E_dc_theta,)) as pool:
         res = list(tqdm(pool.imap(compute_point, jobs, chunksize=4), total=len(jobs), unit="pt"))
@@ -231,8 +227,8 @@ def main():
 
 
 # ---------- exporting output as .npz and .dat ----------
-    a_tag = "" if USE_FIELD_DEPENDENT_A_HOLE else "_AholeE0"   # keep reference runs separate
-    fname = f"EDSR_sphere_map_fz_{target_fZ_GHz:g}_Eth{E_dc_theta:.2f}dc_{E_dc_Vum:g}{a_tag}.npz"
+    f_orb_GHz = model["f_orb_GHz"]
+    fname = f"EDSR_sphere_map_fz_{target_fZ_GHz:g}_Eth{E_dc_theta:.2f}dc_{E_dc_Vum:g}.npz"
     np.savez(fname,
              theta_deg=theta, phi_deg=phi_full,
              fR_MHz=res[..., 0], B_T=res[..., 1], g_eff=res[..., 2], fZ_GHz=res[..., 3],
@@ -240,7 +236,8 @@ def main():
              E_dc_Vum=E_dc_Vum, E_dc_theta_deg=E_dc_theta, target_fZ_GHz=target_fZ_GHz,
              E_ac_Vum=E_ac_Vum, f_orb_GHz=f_orb_GHz, L=L, N=N, B_max_T=B_max_T,
              l0_nm=model["l0_A"] / 10, l_so_nm=model["l_so_A"] / 10,
-             A_hole_file=a_hole_file(E_dc_theta))
+             A_hole=model["A_hole"], Ev_eV=model["E_ref"], kappa=model["kappa"],
+             dot_param_file=DOT_PARAM_FILE)
 
     
     # one row per (theta, phi); theta is the outer loop, phi the inner loop.
@@ -256,7 +253,8 @@ def main():
         f"EDSR sphere map: E^dc = {E_dc_Vum} V/um at theta_E = {E_dc_theta:.2f} deg (from z), f_Z = {target_fZ_GHz} GHz, "
         f"E_ac = {E_ac_Vum} V/um, f_orb = {f_orb_GHz} GHz, N = {N}, L = {L}, "
         f"l0 = {model['l0_A']/10:.4f} nm, l_so = {model['l_so_A']/10:.4f} nm, B_max = {B_max_T} T, "
-        f"A_hole from {a_hole_file(E_dc_theta)}\n"
+        f"A_h = {model['A_hole']} eV A^2, Ev = {model['E_ref']} eV, kappa = {model['kappa']} eV/A^2 "
+        f"(from {DOT_PARAM_FILE})\n"
         f"grid: {len(theta)} theta x {len(phi_full)} phi (NaN = needs B > B_max)\n"
         "theta_deg  phi_deg  fR_MHz  B_T  g_eff  fZ_GHz  converged"
     )
